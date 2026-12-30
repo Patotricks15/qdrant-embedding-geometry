@@ -1,58 +1,59 @@
-# Embedding Geometry and Retrieval Outcomes
+# Embedding geometry and retrieval outcomes
 
-An independent research pilot using public data and an actual local Qdrant server. This is an exploratory evaluation, not a production benchmark.
+An exploratory study of whether score separation is associated with retrieval quality and how unevenly documents appear in results. It uses exact cosine search in a local Qdrant server, not simulated search. The original [SciFact pilot](results/summary.json) and its [figure](results/figure.png) are preserved; the expanded study repeats the analysis on SciFact and adds NFCorpus.
 
-## Research question
+## Design
 
-Are nearest-neighbor margins and document hubness associated with retrieval outcomes?
+For each judged BEIR test query, retrieve 10 documents using exact cosine search. Compute graded nDCG@10, recall@10, and the top-1 minus top-2 score margin. Calculate Spearman's rank correlation between margin and nDCG@10 across queries. Count each document's appearances in the top 10 across all test queries, **including documents never returned**. These occurrence counts describe exposure, not a causal explanation of hubness.
 
-## Method
+Both datasets use the same [`all-MiniLM-L6-v2`](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) revision `1110a243fdf4706b3f48f1d95db1a4f5529b4d41`, attention-mask mean pooling, 256-token truncation and L2 normalization. Documents are title plus text. Search uses Qdrant v1.21.0 (local image ID `sha256:2cbc4543e574deb7df55e41eea0acfe577765ed5c3eebd850e9b6000466aeb23`) with exact search requested, m=16, ef_construct=100, indexing threshold 1 KB and full-scan threshold 10 KB; these are not default planner settings. The complete index is awaited before querying. Positive test qrels define relevant documents and supply graded gains `2^grade - 1`.
 
-Use exact Qdrant cosine search. Count how often each document appears in query top-10 results and correlate each query's top-1 minus top-2 similarity margin with its nDCG@10. The embeddings are already L2-normalized; cosine and dot product are therefore equivalent up to numerical precision and are not presented as an independent comparison.
+For Spearman correlation, nDCG values are rounded to 12 decimal places before ranking so that floating-point summation differences do not split mathematical ties. We report 95% percentile bootstrap intervals based on 2,000 resamples of **queries**, with seed 2026, separately for each dataset and statistic. They quantify query-sampling uncertainty conditional on this corpus, model, and judgment set; they are not document-sampling or cross-dataset intervals. No hypothesis test, multiple-comparison correction, or causal interpretation is claimed.
 
-Dataset: [BEIR SciFact](https://huggingface.co/datasets/BeIR/scifact), 5,183 documents and 300 judged test queries unless a subset is stated above. Embeddings use [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2), revision `1110a243fdf4706b3f48f1d95db1a4f5529b4d41`, mean pooling and L2 normalization. Document encoding truncates at 256 tokens. Test qrels provide graded relevance; nDCG and recall are measured at document level. Qdrant v1.21.0 used m=16 and ef_construct=100 unless varied. All indexing was complete before evaluation. The indexing threshold was 1 KB and the full-scan threshold was 10 KB, so these are not default-planner settings.
+## Expanded results
 
-## Results
+| Dataset | Queries | Mean nDCG@10 (95% CI) | Margin–nDCG Spearman ρ (95% CI) | Documents returned / corpus | Maximum appearances |
+|---|---:|---:|---:|---:|---:|
+| SciFact | 300 | 0.645 (0.600–0.692) | 0.549 (0.469–0.626) | 2,004 / 5,183 | 6 |
+| NFCorpus | 323 | 0.317 (0.284–0.353) | 0.224 (0.126–0.320) | 1,918 / 3,633 | 12 |
 
-Spearman correlation between score margin and nDCG@10 is **0.549**; 2004 documents appear at least once in query top-10s, and the most frequent appears 6 times.
+Both datasets show a positive association in this sample, weaker on NFCorpus. Differences in judgments and query sets preclude attributing the difference to a single cause. Mean recall@10 is 0.783 and 0.155, respectively.
 
-![Study results](results/figure.png)
+![Margins, relevance and document exposure](results-expanded/figure.png)
 
-[Full measured results](results/summary.json)
+The measured results, per-query IDs, top-10 rankings and scores, document occurrence counts, dataset/model metadata, and software versions are in [the expanded summary](results-expanded/summary.json). The figure plots margin versus nDCG and the complementary distribution of document appearances.
+
+An initial independent check exposed a floating-point tie-handling discrepancy in the correlation calculation. The published analysis was recomputed from the saved Qdrant rankings using the tie rule above; the rankings were not regenerated.
+
+## Reproducibility
+
+Data and model weights are not committed. The scripts use the BEIR public archives, verified by the SHA-256 values in `common.py`, and the model revision above. The `.npz` metadata, archive-to-embedding ID order, vector dimensions, finiteness and normalization are checked before running. The summary records the SHA-256 of each exact `.npz` file used here. That file hash is provenance for these bytes, not a promise that re-encoding or ZIP serialization is bitwise identical on another machine.
+
+For an independently provisioned Python environment, dependencies are pinned in `requirements.txt`; run `python -m unittest -v`. Download the archives with `python download_data.py` and generate each dataset with:
+
+```bash
+python prepare.py --dataset scifact --output data/scifact.npz --threads 3
+python prepare.py --dataset nfcorpus --output data/nfcorpus.npz --threads 3
+```
+
+The download and model preparation commands require external resources unless the archives and pinned model revision are already cached. This study used locally available archives, vectors, dependencies and Docker image; it did not download them during the expanded run.
+
+On Linux with Docker, `flock`, `taskset`, `curl` and the already-present `qdrant/qdrant:v1.21.0` image, run:
+
+```bash
+LOCK_FILE=/absolute/path/to/shared-compute.lock PYTHON=/absolute/path/to/python \
+  bash run_expanded.sh results-reproduced
+```
+
+The script holds the lock for server creation, experiment, independent verification and cleanup. It creates a uniquely named disposable container on an ephemeral loopback port, restricts it and Python to at most three shared CPUs, limits numerical-library threads to three, refuses to pull an image, and stops only the container it created. It does not overwrite a nonempty output directory. Set the lock to the one used by other jobs on the machine. On other platforms, launch an equivalent **dedicated** local Qdrant instance and run `expanded_study.py --output ...` followed by `verify_expanded.py .../summary.json`. Never use a shared or production server.
+
+The independent verifier recomputes all query-document dot products, checks the saved top-10 sets and scores within a floating-point tolerance, and recalculates qrel metrics, exposure counts and Spearman correlation. Ties within tolerance are accepted. It does not prove the provenance of the embeddings or the correctness of their original encoding.
 
 ## Limitations
 
-A query-document occurrence count is a descriptive hubness proxy, not a full geometric theory. The correlation is observational and does not establish cause. One embedding model and one biomedical dataset limit generality.
-
-All reported latency values are one batch wall-clock measurement divided by the number of queries, including network/serialization overhead, not per-query latency percentiles. The shared host may introduce noise. There are no confidence intervals. Public data and model weights have their own licenses and are not included here.
-
-## Reproduce
-
-Python 3.12 and CPU were used. Download and hash-check the public BEIR files, then create embeddings using the pinned model revision:
-
-```bash
-python -m pip install -r requirements.txt
-python -m unittest -v
-python download_data.py
-python prepare.py --dataset scifact --output data/scifact.npz --threads 3
-```
-
-In another terminal, launch the pinned server bound to localhost. The container is temporary; the experiment creates and deletes only its own randomly named collections:
-
-```bash
-docker run --rm --name qdrant-research --cpus=3 --memory=4g \
-  -e QDRANT__TELEMETRY_DISABLED=true -p 127.0.0.1:6333:6333 qdrant/qdrant:v1.21.0
-```
-
-Then run the study. It refuses to overwrite a nonempty output directory:
-
-```bash
-OPENBLAS_NUM_THREADS=3 OMP_NUM_THREADS=3 python study.py --output reproduced-results
-```
-
-For quantization, optionally set `QDRANT_CONTAINER=qdrant-research` to measure collection-directory allocated disk bytes using `docker exec` and `du -sB1`; otherwise disk size is reported as null. Use `QDRANT_URL` only to explicitly select another Qdrant endpoint. Never point experiments at a shared or production server.
+This is an observational, descriptive analysis, not a benchmark of HNSW, latency, quantization or Qdrant defaults. Both datasets are biomedical and use one model and one test split; different corpora, encoders or query populations can produce different associations. BEIR relevance judgments are incomplete, so an unjudged document is treated as nonrelevant and measured quality may underestimate true relevance. Query dependence, ties and finite-sample effects limit bootstrap interpretation. The document exposure plot depends on the specific query set and is not an intrinsic measure of corpus geometry. No confidence interval covers uncertainty in the embedding model or label construction.
 
 ## References
 
-- [Radovanović et al., Hubs in Space: Popular Nearest Neighbors in High-Dimensional Data](https://jmlr.org/papers/v11/radovanovic10a.html).
-- [Thakur et al., BEIR: A Heterogeneous Benchmark for Zero-shot Evaluation of Information Retrieval Models](https://arxiv.org/abs/2104.08663).
+- [BEIR benchmark](https://arxiv.org/abs/2104.08663); [SciFact](https://huggingface.co/datasets/BeIR/scifact) and [NFCorpus](https://huggingface.co/datasets/BeIR/nfcorpus).
+- [Radovanović et al., Hubs in Space](https://jmlr.org/papers/v11/radovanovic10a.html).
